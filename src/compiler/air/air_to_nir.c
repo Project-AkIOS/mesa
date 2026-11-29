@@ -2071,6 +2071,9 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
       if (!d)
          return air_error(c, "instruction: a return of a value this cannot put in a "
                              "register, from a function called in the module");
+      /* (AkIOS 11-29) a bool goes into the 32-bit return variable widened (the caller narrows it again) */
+      if (d->bit_size == 1)
+         d = nir_b2i32(&c->b, d);
       nir_store_deref(&c->b, c->ret_deref, d, nir_component_mask(d->num_components));
       return true;
    }
@@ -2673,6 +2676,47 @@ air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *nam
          return false;
    }
 
+   /* (AkIOS 11-29) A FUNCTION THAT ONLY PACKS ITS ARGUMENTS INTO A STRUCT (CoreImage's function-stitched kernels:
+    * airstitcher._ci_sampler_builder puts a texture, a sampler and a constant buffer -- pointers -- with a float2 into
+    * coreimage::Sampler_h and returns it): evaluated here, in the caller, its arguments as the caller has them. As a
+    * NIR call its result came back as plain values, the pointers in it no longer bindings, and the next callee's
+    * getelementptr on one was refused ("on something that is not a pointer"): every such CoreImage kernel, among them
+    * the linear-to-sRGB conversion iOS 27's icons go through. One block of insertvalue, extractvalue and casts, ending
+    * in ret. */
+   if (!f->is_declaration && f->num_blocks == 1 && f->fn_type->elem && type_is_aggregate(f->fn_type->elem)) {
+      const struct air_block *blk = &f->blocks[0];
+      bool packer = blk->num_insts > 0 && blk->insts[blk->num_insts - 1]->op == AIR_OP_RET &&
+                    blk->insts[blk->num_insts - 1]->num_operands == 1;
+      for (unsigned k = 0; packer && k + 1 < blk->num_insts; k++) {
+         unsigned op = blk->insts[k]->op;
+         packer = op == AIR_OP_INSERTVAL || op == AIR_OP_EXTRACTVAL || op == AIR_OP_CAST;
+      }
+      if (packer) {
+         for (unsigned i = 0; i < f->num_args; i++)
+            air_set(c, &f->args[i], argv[i]);
+         for (unsigned k = 0; k + 1 < blk->num_insts; k++) {
+            if (!translate_instruction(c, blk->insts[k]))
+               return false;
+         }
+         struct air_val *result = air_get(c, blk->insts[blk->num_insts - 1]->operands[0]);
+         if (!result)
+            return false;
+         air_set(c, &in->base, result);
+         /* (its values forgotten again: another call of it binds other arguments) */
+         for (unsigned k = 0; k < blk->num_insts; k++) {
+            struct hash_entry *he = _mesa_hash_table_search(c->values, &blk->insts[k]->base);
+            if (he)
+               _mesa_hash_table_remove(c->values, he);
+         }
+         for (unsigned i = 0; i < f->num_args; i++) {
+            struct hash_entry *he = _mesa_hash_table_search(c->values, &f->args[i]);
+            if (he)
+               _mesa_hash_table_remove(c->values, he);
+         }
+         return true;
+      }
+   }
+
    nir_function *fn = translate_callee(c, f, argv, is_param);
    if (!fn)
       return false;   /* translate_callee has said why */
@@ -2732,8 +2776,14 @@ air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *nam
    if (agg_ret) {
       unsigned k = 0;
       air_set(c, &in->base, aggregate_load_return(c, rt, ret_vars, &k));
-   } else if (has_ret)
-      air_set(c, &in->base, air_val_ssa(c, nir_load_var(&c->b, tmp)));
+   } else if (has_ret) {
+      nir_def *r = nir_load_var(&c->b, tmp);
+      /* (AkIOS 11-29) a bool returned (CoreImage's _ci_early_out: zeroext i1) comes back in the 32-bit return variable;
+       * a branch on it wants one bit (nir_lower_goto_ifs asserted) */
+      if (rt->kind == AIR_TYPE_INT && rt->bits == 1 && r->bit_size != 1)
+         r = nir_ine_imm(&c->b, r, 0);
+      air_set(c, &in->base, air_val_ssa(c, r));
+   }
    return true;
 }
 
