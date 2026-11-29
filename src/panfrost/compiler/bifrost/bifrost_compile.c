@@ -4771,15 +4771,21 @@ find_all_dominated_predecessors(const bi_context *ctx, bi_block *b,
     * propagate the in_loop info all the way through.
     */
    for (uint32_t iter = 0; iter < ctx->num_blocks - 1; ++iter) {
+      bool progress = false;
       bi_foreach_block(ctx, block) {
          bi_foreach_successor(block, succ) {
             if ((succ == b || BITSET_TEST(out, succ->index)) &&
                 BITSET_TEST(dominators, block->index)) {
-               BITSET_SET(out, block->index);
+               if (!BITSET_TEST(out, block->index)) {
+                  BITSET_SET(out, block->index);
+                  progress = true;
+               }
                break;
             }
          }
       }
+      if (!progress)
+         break;
    }
 }
 
