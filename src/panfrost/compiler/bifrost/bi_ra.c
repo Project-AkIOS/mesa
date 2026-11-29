@@ -1254,7 +1254,7 @@ bi_register_allocate(bi_context *ctx)
          if (ctx->inputs->is_blend)
             UNREACHABLE("Blend shaders may not spill");
 
-         bi_spill_ssa(ctx, regs_to_use);
+         bi_spill_ssa(ctx, regs_to_use > 32 ? regs_to_use - 16 : regs_to_use);   /* (AkIOS: a margin) */
          spill_count += bi_lower_spill(ctx, spill_count);
 
          /* By default, we use packed TLS addressing on Valhall.
