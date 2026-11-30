@@ -106,6 +106,13 @@ struct air_ctx {
    /* a texture chosen while the shader runs that may be Metal's null texture (BlinkDetection, 11-20): the index
     * reserved for it, plus one (0: none yet) -- a resource the driver always binds its zero texture at */
    unsigned null_texture_slot_plus1;
+   /* (11-30) a post-tessellation vertex function ([[patch(quad|triangle, N)]]): N control points (0: not one), the
+    * control-point function's name (MTL_CONTROL_POINT_FN) and its fields' attribute locations, in field order */
+   unsigned patch_points;
+   const char *cp_fn;
+   unsigned cp_num;
+   unsigned cp_loc[16];
+   nir_variable *cp_var[16];
    unsigned read_sampler_plus1;   /* air.get_read_sampler's inline sampler index + 1 (0: none yet) */
    /* an explicit imageblock (IMAGEBLOCKS, air_to_nir.c): a pixel's bytes (0: none) and its place in threadgroup memory */
    unsigned imageblock_bytes, imageblock_base;
@@ -206,6 +213,7 @@ bool air_error(struct air_ctx *c, const char *fmt, ...) PRINTFLIKE(2, 3);
 
 /* value bookkeeping */
 struct air_val *air_val_ssa(struct air_ctx *c, nir_def *def);
+bool air_control_point_call(struct air_ctx *c, const struct air_inst *in);
 struct air_val *air_val_ptr(struct air_ctx *c, struct air_ptr ptr);
 struct air_val *air_get(struct air_ctx *c, const struct air_value *v);
 void air_set(struct air_ctx *c, const struct air_value *v, struct air_val *val);

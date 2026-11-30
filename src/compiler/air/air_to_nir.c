@@ -925,6 +925,43 @@ make_io_var(struct air_ctx *c, nir_variable_mode mode, const struct air_type *t,
    return var;
 }
 
+/* (11-30) a post-tessellation vertex function's control point I: cp_fn(I, handle) returns the point's fields, each the
+ * attribute at its location read for that point -- an input array of N per field (as a TES's per-vertex inputs), which
+ * the runtime's fetch reads at the patch's control point I (step function PerPatchControlPoint) */
+bool
+air_control_point_call(struct air_ctx *c, const struct air_inst *in)
+{
+   const struct air_type *rt = in->base.type;
+   unsigned n = rt->kind == AIR_TYPE_STRUCT ? rt->num_members : 1;
+   if (in->num_operands < 2)
+      return air_error(c, "intrinsic: %s without the point's index", c->cp_fn);
+   if (n > c->cp_num)
+      return air_error(c, "intrinsic: %s returns %u fields, the metadata names %u", c->cp_fn, n, c->cp_num);
+   struct air_val *iv = air_get(c, in->operands[1]);
+   if (!iv || iv->kind != AIR_VAL_SSA)
+      return air_error(c, "intrinsic: %s's index is not a value", c->cp_fn);
+   nir_def *index = nir_u2u32(&c->b, iv->def);
+   struct air_val *agg = rt->kind == AIR_TYPE_STRUCT ? air_val_agg(c, n) : NULL;
+   for (unsigned k = 0; k < n; k++) {
+      const struct air_type *ft = rt->kind == AIR_TYPE_STRUCT ? rt->members[k] : rt;
+      if (!c->cp_var[k]) {
+         nir_variable *v = make_io_var(c, nir_var_shader_in, ft, VERT_ATTRIB_GENERIC0 + c->cp_loc[k], "control_point");
+         v->type = glsl_array_type(v->type, c->patch_points, 0);
+         v->data.driver_location = c->nir->num_inputs++;
+         c->cp_var[k] = v;
+      }
+      nir_deref_instr *d = nir_build_deref_array(&c->b, nir_build_deref_var(&c->b, c->cp_var[k]), index);
+      nir_def *val = fit(c, nir_load_deref(&c->b, d), ft);
+      if (agg)
+         agg->elems[k] = air_val_ssa(c, val);
+      else
+         air_set(c, &in->base, air_val_ssa(c, val));
+   }
+   if (agg)
+      air_set(c, &in->base, agg);
+   return true;
+}
+
 /* fragment inputs and vertex outputs take the slots in the order they appear;
  * the runtime links the two sides by name (docs/air.md section 7.5)
  */
@@ -1085,6 +1122,49 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       }
       return air_error(c, "interface: air.position as an input of a %s shader",
                        gl_shader_stage_name(c->nir->info.stage));
+   }
+   /* (11-30) a post-tessellation vertex function's own arguments: the point's place in the patch (NIR's tess coord:
+    * u, v[, w]), the patch's id (NIR's primitive id), and the control points (read through the control-point function,
+    * each field an attribute at its location: the fetch indexes it by patch and point) */
+   if (md_key(node, "air.position_in_patch") >= 0) {
+      if (!c->patch_points)
+         return air_error(c, "interface: air.position_in_patch outside a patch function");
+      nir_def *tc = nir_load_tess_coord(&c->b);
+      c->params[param] = air_val_ssa(c, fit(c, nir_trim_vector(&c->b, tc, MIN2(air_nir_components(t), 3)), t));
+      return true;
+   }
+   if (md_key(node, "air.patch_id") >= 0) {
+      if (!c->patch_points)
+         return air_error(c, "interface: air.patch_id outside a patch function");
+      c->params[param] = air_val_ssa(c, fit(c, nir_load_primitive_id(&c->b), t));
+      return true;
+   }
+   if (md_key(node, "air.patch_control_point_input") >= 0) {
+      if (!c->patch_points)
+         return air_error(c, "interface: air.patch_control_point_input outside a patch function");
+      c->cp_num = 0;
+      for (unsigned i = 0; i < node->num_ops; i++) {
+         const struct air_md *sub = node->ops[i];
+         if (!sub || sub->kind != AIR_MD_NODE)
+            continue;
+         int fk = md_key(sub, "air.patch_control_point_function");
+         if (fk >= 0) {
+            const struct air_md *fv = sub->ops[fk + 1];
+            if (fv && fv->kind == AIR_MD_VALUE && fv->value && fv->value->name)
+               c->cp_fn = fv->value->name;
+            continue;
+         }
+         uint64_t loc;
+         if (md_key_int(sub, "air.location_index", &loc)) {
+            if (c->cp_num == ARRAY_SIZE(c->cp_loc))
+               return air_error(c, "interface: more than 16 control-point fields");
+            c->cp_loc[c->cp_num++] = (unsigned)loc;
+         }
+      }
+      if (!c->cp_fn)
+         return air_error(c, "interface: air.patch_control_point_input without its function");
+      c->params[param] = air_val_ssa(c, nir_imm_int64(&c->b, 0));   /* (the opaque handle: only passed to cp_fn) */
+      return true;
    }
    if (md_key(node, "air.fragment_input") >= 0 || md_key(node, "air.vertex_input") >= 0 ||
        md_key(node, "air.stage_in") >= 0) {
@@ -4179,6 +4259,26 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
             break;
          }
          translate_output(&c, out_node->ops[i], i, ft, &next_out_varying);
+      }
+   }
+
+   /* (11-30) a post-tessellation vertex function: the entry's fourth node !{"air.patch", "quad"|"triangle",
+    * "air.patch_control_point", N}. Recorded in info.tess for the runtime, which runs it as an ordinary vertex
+    * function over a grid of the patch (hakios-metal's compile_mali.c: the tessellator emulated in its prologue) */
+   if (!wrap && stage == MESA_SHADER_VERTEX && entry->num_ops > 3 && entry->ops[3] && entry->ops[3]->kind == AIR_MD_NODE) {
+      const struct air_md *pn = entry->ops[3];
+      int k = md_key(pn, "air.patch");
+      if (k >= 0) {
+         const char *domain = md_str(pn, k + 1);
+         uint64_t n = 0;
+         md_key_int(pn, "air.patch_control_point", &n);
+         if (!domain || (strcmp(domain, "quad") && strcmp(domain, "triangle")) || n == 0 || n > 32) {
+            air_error(&c, "interface: a patch of domain %s with %u control points", domain ? domain : "?", (unsigned)n);
+         } else {
+            c.nir->info.tess._primitive_mode = !strcmp(domain, "quad") ? TESS_PRIMITIVE_QUADS : TESS_PRIMITIVE_TRIANGLES;
+            c.nir->info.tess.tcs_vertices_out = n;
+            c.patch_points = n;
+         }
       }
    }
 

@@ -1546,6 +1546,8 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
 {
    if (!strncmp(name, "llvm.", 5))
       return llvm_op(c, in, name);
+   if (c->cp_fn && !strcmp(name, c->cp_fn))
+      return air_control_point_call(c, in);
 
    if (strncmp(name, "air.", 4))
       return air_call_in_module(c, in, name);
